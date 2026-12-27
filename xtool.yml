@@ -1,0 +1,4 @@
+version: 1
+bundleID: app.eoslink.r100.264330
+product: EOSLink
+infoPath: Info.plist

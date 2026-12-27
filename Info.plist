@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDisplayName</key>
+	<string>EOS Link</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Connects to your camera over its Wi-Fi.</string>
+	<key>NSPhotoLibraryAddUsageDescription</key>
+	<string>Saves pictures you download from the camera.</string>
+	<key>UIUserInterfaceStyle</key>
+	<string>Dark</string>
+</dict>
+</plist>
