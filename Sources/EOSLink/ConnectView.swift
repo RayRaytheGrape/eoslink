@@ -7,6 +7,7 @@ struct ConnectView: View {
     @StateObject private var camera = CameraModel()
     @State private var showLog = false
     @State private var showSettings = false
+    @State private var showGallery = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -19,6 +20,7 @@ struct ConnectView: View {
         .foregroundStyle(.white)
         .sheet(isPresented: $showLog) { LogView(camera: camera) }
         .sheet(isPresented: $showSettings) { AddressView(camera: camera) }
+        .sheet(isPresented: $showGallery) { GalleryView(camera: camera) }
     }
 
     private var readouts: some View {
@@ -77,8 +79,12 @@ struct ConnectView: View {
             .buttonStyle(.plain)
             .accessibilityLabel(buttonLabel)
             Spacer()
-            RoundButton(symbol: "wifi", label: "Address") { showSettings = true }
-                .disabled(camera.isBusy)
+            if camera.phase == .connected {
+                RoundButton(symbol: "photo.on.rectangle", label: "Photos") { showGallery = true }
+            } else {
+                RoundButton(symbol: "wifi", label: "Address") { showSettings = true }
+                    .disabled(camera.isBusy)
+            }
         }
         .padding(.horizontal, 32)
         .padding(.top, 8)
@@ -118,7 +124,7 @@ struct ConnectView: View {
         switch camera.phase {
         case .idle: return "Join the camera's Wi-Fi in Settings, then tap the button"
         case .connecting(let step): return step
-        case .connected: return "This camera accepts the app. Tap the button to disconnect."
+        case .connected: return "Tap Photos to see the card. Tap the button to disconnect."
         case .failed(let reason): return reason
         }
     }

@@ -144,6 +144,8 @@ actor PTPIPClient {
     private var event: Channel?
     private var transaction: UInt32 = 0
     private var sessionOpen = false
+    private var busy = false
+    private var waiting: [CheckedContinuation<Void, Never>] = []
 
     init(host: String, port: UInt16 = 15740, log: @escaping @Sendable (String) -> Void) {
         self.host = host
@@ -226,8 +228,31 @@ actor PTPIPClient {
         return result
     }
 
+    /// Every file on every card, folders included. Parameters: all storages,
+    /// all formats, all folders.
+    func objectHandles() async throws -> [UInt32] {
+        var reader = ByteReader(try await run(.getObjectHandles, [0xFFFF_FFFF, 0, 0]))
+        return try reader.u32Array()
+    }
+
+    func objectInfo(_ handle: UInt32) async throws -> ObjectInfo {
+        try ObjectInfo(handle: handle, try await run(.getObjectInfo, [handle]))
+    }
+
+    /// The small JPEG preview the camera keeps with each picture.
+    func thumbnail(_ handle: UInt32) async throws -> [UInt8] {
+        try await run(.getThumb, [handle])
+    }
+
+    /// The whole file. A RAW file is about 30 MB, so this waits longer.
+    func file(_ handle: UInt32) async throws -> [UInt8] {
+        try await run(.getObject, [handle], timeout: 120)
+    }
+
     func disconnect() async {
-        if sessionOpen {
+        // While a download is running, skip the polite goodbye: closing the
+        // connections ends the download at once.
+        if sessionOpen && !busy {
             sessionOpen = false
             _ = try? await run(.closeSession)
         }
@@ -238,8 +263,32 @@ actor PTPIPClient {
         log("Disconnected")
     }
 
-    /// Sends one command and collects its data. Call these one at a time.
-    private func run(_ operation: PTPOperation, _ parameters: [UInt32] = []) async throws -> [UInt8] {
+    /// The camera handles one command at a time. Actors let a second caller in
+    /// while the first one waits, so callers queue here instead.
+    private func acquire() async {
+        if !busy {
+            busy = true
+            return
+        }
+        await withCheckedContinuation { waiting.append($0) }
+    }
+
+    private func release() {
+        if waiting.isEmpty {
+            busy = false
+        } else {
+            waiting.removeFirst().resume()
+        }
+    }
+
+    /// Sends one command and collects its data.
+    private func run(
+        _ operation: PTPOperation, _ parameters: [UInt32] = [], timeout: TimeInterval = 15
+    ) async throws -> [UInt8] {
+        await acquire()
+        defer { release() }
+        // A thumbnail that scrolled off screen is no longer wanted.
+        try Task.checkCancellation()
         guard let command else { throw PTPError.closed }
         let id = transaction
         transaction += 1
@@ -252,7 +301,7 @@ actor PTPIPClient {
 
         var data: [UInt8] = []
         while true {
-            let packet = try await command.receive(timeout: 15, during: "running \(operation)")
+            let packet = try await command.receive(timeout: timeout, during: "running \(operation)")
             var reader = ByteReader(packet.body)
             switch packet.type {
             case PTPIPPacket.startData:

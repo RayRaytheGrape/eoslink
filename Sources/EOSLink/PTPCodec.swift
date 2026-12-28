@@ -1,12 +1,17 @@
 import Foundation
 
-/// Commands this phase may send. All of them only read from the camera.
+/// Every command the app may send. All of them only read from the camera:
+/// nothing here can delete, format or change a setting.
 enum PTPOperation: UInt16 {
     case getDeviceInfo = 0x1001
     case openSession = 0x1002
     case closeSession = 0x1003
     case getStorageIDs = 0x1004
     case getStorageInfo = 0x1005
+    case getObjectHandles = 0x1007
+    case getObjectInfo = 0x1008
+    case getObject = 0x1009
+    case getThumb = 0x100A
 }
 
 enum PTPIPPacket {
@@ -179,5 +184,29 @@ struct StorageInfo {
         try reader.skip(6)                  // storage type, file system, access
         capacity = try reader.u64()
         free = try reader.u64()
+    }
+}
+
+/// One file or folder on the card (PTP ObjectInfo).
+struct ObjectInfo {
+    let handle: UInt32
+    let format: UInt16
+    let size: UInt32
+    let filename: String
+    let captureDate: String              // like 20261228T143005, may be empty
+
+    var isFolder: Bool { format == 0x3001 }
+
+    init(handle: UInt32, _ bytes: [UInt8]) throws {
+        self.handle = handle
+        var reader = ByteReader(bytes)
+        _ = try reader.u32()                // storage ID
+        format = try reader.u16()
+        _ = try reader.u16()                // protection
+        size = try reader.u32()
+        try reader.skip(2 + 4 * 6)          // thumbnail format, size, width, height; image width, height, depth
+        try reader.skip(4 + 2 + 4 + 4)      // parent, association type, association detail, sequence
+        filename = try reader.string()
+        captureDate = (try? reader.string()) ?? ""
     }
 }
