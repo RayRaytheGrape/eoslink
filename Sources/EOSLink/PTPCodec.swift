@@ -1,8 +1,9 @@
 import Foundation
 
-/// Every command the app may send. All of them only read from the camera:
-/// nothing here can delete, format or change a setting.
-enum PTPOperation: UInt16 {
+/// Every command the app may send. There is no delete, format, firmware or
+/// network-setup command in this list, on purpose.
+enum PTPOperation: UInt16, CaseIterable {
+    // Standard commands. These only read.
     case getDeviceInfo = 0x1001
     case openSession = 0x1002
     case closeSession = 0x1003
@@ -12,6 +13,34 @@ enum PTPOperation: UInt16 {
     case getObjectInfo = 0x1008
     case getObject = 0x1009
     case getThumb = 0x100A
+    case getPartialObject = 0x101B
+    // Canon commands for remote control.
+    case setProperty = 0x9110
+    case setRemoteMode = 0x9114
+    case setEventMode = 0x9115
+    case getEvent = 0x9116
+    case keepDeviceOn = 0x911D
+    case requestProperty = 0x9127
+    case releaseOn = 0x9128
+    case releaseOff = 0x9129
+    case movieModeOn = 0x9133
+    case movieModeOff = 0x9134
+    case requestReadouts = 0x913D
+    case getLiveView = 0x9153
+    case autofocus = 0x9154
+    case driveLens = 0x9155
+    case zoom = 0x9158
+    case zoomPosition = 0x9159
+    case touchFocus = 0x915B
+    case cancelAutofocus = 0x9160
+    case listFiles = 0x9173
+}
+
+enum PTPCode {
+    static let ok: UInt16 = 0x2001
+    static let busy: UInt16 = 0x2019
+    static let notReady: UInt16 = 0xA102
+    static let listBusy: UInt16 = 0xA106
 }
 
 enum PTPIPPacket {
@@ -29,6 +58,13 @@ enum PTPIPPacket {
     static let pong: UInt32 = 14
 }
 
+/// What the camera answered to one command.
+struct PTPResponse {
+    let code: UInt16
+    let parameters: [UInt32]
+    let data: [UInt8]
+}
+
 enum PTPError: LocalizedError {
     case badAddress
     case timedOut(String)
@@ -38,6 +74,8 @@ enum PTPError: LocalizedError {
     case closed
     case malformed(String)
     case response(PTPOperation, UInt16)
+    case shutter(UInt32)
+    case unavailable(String)
 
     var errorDescription: String? {
         switch self {
@@ -55,15 +93,66 @@ enum PTPError: LocalizedError {
             return "The camera closed the connection."
         case .malformed(let what):
             return "Unexpected reply from the camera (\(what))."
+        case .response(_, PTPCode.busy), .response(_, PTPCode.listBusy):
+            return "The camera is busy. Try again in a moment."
         case .response(let operation, let code):
             return "The camera answered 0x\(hex(code)) to \(operation)."
+        case .shutter(let reason):
+            return Self.shutterReason(reason)
+        case .unavailable(let reason):
+            return reason
         }
+    }
+
+    /// False once the connection itself is gone and only reconnecting helps.
+    var isRecoverable: Bool {
+        switch self {
+        case .response, .shutter, .malformed, .unavailable: return true
+        default: return false
+        }
+    }
+
+    /// The camera can accept the shutter command and still not take a picture.
+    private static func shutterReason(_ reason: UInt32) -> String {
+        switch reason {
+        case 1: return "Couldn't focus. Aim at something with an edge or more light."
+        case 4: return "The camera is cleaning its sensor."
+        case 6: return "No card in the camera."
+        case 7: return "The camera can't write to the card."
+        case 8: return "The card is locked. Slide its side switch."
+        case 10: return "The flash is still charging."
+        case 11: return "No lens attached."
+        case 12, 14: return "The camera is in movie mode."
+        case 15: return "The lens is folded in. Twist it out first."
+        default: return "The camera didn't take the picture (reason \(reason))."
+        }
+    }
+}
+
+extension Error {
+    /// True if only this one command failed and the connection still works.
+    var leavesConnectionOpen: Bool {
+        (self as? PTPError)?.isRecoverable ?? (self is CancellationError)
     }
 }
 
 func hex(_ value: UInt16) -> String {
     let digits = String(value, radix: 16, uppercase: true)
     return String(repeating: "0", count: max(0, 4 - digits.count)) + digits
+}
+
+/// First bytes of a packet as text, for the log.
+func hexDump(_ bytes: [UInt8], limit: Int = 48) -> String {
+    var text = bytes.prefix(limit).map { String(format: "%02X", $0) }.joined(separator: " ")
+    if bytes.count > limit { text += " ..." }
+    return text
+}
+
+/// Little-endian number at an offset, or 0 past the end.
+func le32(_ bytes: [UInt8], _ offset: Int) -> UInt32 {
+    guard offset >= 0, offset + 4 <= bytes.count else { return 0 }
+    return UInt32(bytes[offset]) | UInt32(bytes[offset + 1]) << 8
+        | UInt32(bytes[offset + 2]) << 16 | UInt32(bytes[offset + 3]) << 24
 }
 
 /// Builds little-endian packets.
@@ -79,6 +168,11 @@ struct ByteWriter {
         for shift in [UInt32(0), 8, 16, 24] {
             bytes.append(UInt8((value >> shift) & 0xFF))
         }
+    }
+
+    mutating func u64(_ value: UInt64) {
+        u32(UInt32(truncatingIfNeeded: value))
+        u32(UInt32(truncatingIfNeeded: value >> 32))
     }
 
     mutating func raw(_ more: [UInt8]) { bytes += more }
@@ -148,6 +242,14 @@ struct ByteReader {
         return String(decoding: units.prefix { $0 != 0 }, as: UTF16.self)
     }
 
+    /// Plain text in a field of fixed size.
+    mutating func ascii(_ size: Int) throws -> String {
+        guard remaining >= size else { throw PTPError.malformed("too short") }
+        let field = bytes[position..<(position + size)]
+        position += size
+        return String(decoding: field.prefix { $0 != 0 }, as: UTF8.self)
+    }
+
     /// Text that ends at a zero or at the end of the packet.
     mutating func zeroTerminatedText() -> String {
         var units: [UInt16] = []
@@ -175,11 +277,14 @@ struct DeviceInfo {
     }
 }
 
-struct StorageInfo {
+/// One memory card.
+struct Card {
+    let id: UInt32
     let capacity: UInt64
     let free: UInt64
 
-    init(_ bytes: [UInt8]) throws {
+    init(id: UInt32, _ bytes: [UInt8]) throws {
+        self.id = id
         var reader = ByteReader(bytes)
         try reader.skip(6)                  // storage type, file system, access
         capacity = try reader.u64()
@@ -187,26 +292,127 @@ struct StorageInfo {
     }
 }
 
-/// One file or folder on the card (PTP ObjectInfo).
-struct ObjectInfo {
-    let handle: UInt32
-    let format: UInt16
-    let size: UInt32
-    let filename: String
-    let captureDate: String              // like 20261228T143005, may be empty
+/// One picture, video or folder on the card.
+struct CardFile: Identifiable, Hashable {
+    let id: UInt32                  // the camera's handle for it
+    let card: UInt32
+    let name: String
+    let size: UInt64
+    /// Seconds since 1970, counted in the camera's own clock time.
+    let time: TimeInterval
+    let isFolder: Bool
 
-    var isFolder: Bool { format == 0x3001 }
+    /// JPG, CR3, MP4...
+    var kind: String { (name as NSString).pathExtension.uppercased() }
+    var isVideo: Bool { ["MP4", "MOV"].contains(kind) }
+    var isRaw: Bool { ["CR3", "CR2"].contains(kind) }
+    var isPicture: Bool { isRaw || ["JPG", "JPEG", "HIF"].contains(kind) }
 
-    init(handle: UInt32, _ bytes: [UInt8]) throws {
-        self.handle = handle
+    /// Canon's file list: a count, then one record per file. Records are 60
+    /// bytes, or 56 in the older form that has a shorter size field.
+    static func list(_ bytes: [UInt8]) throws -> [CardFile] {
         var reader = ByteReader(bytes)
-        _ = try reader.u32()                // storage ID
-        format = try reader.u16()
-        _ = try reader.u16()                // protection
-        size = try reader.u32()
+        let count = Int(try reader.u32())
+        guard count <= reader.remaining / 56 else { throw PTPError.malformed("file list") }
+        var files: [CardFile] = []
+        files.reserveCapacity(count)
+        for _ in 0..<count {
+            let start = reader.position
+            let length = Int(try reader.u32())
+            guard length >= 56, length <= bytes.count - start else {
+                throw PTPError.malformed("file record of \(length) bytes")
+            }
+            let handle = try reader.u32()
+            let card = try reader.u32()
+            let format = try reader.u32() & 0xFFFF
+            let folder = try reader.u32()
+            try reader.skip(4)              // protection and other flags
+            let size: UInt64
+            if length >= 60 {
+                size = try reader.u64()
+            } else {
+                size = UInt64(try reader.u32())
+            }
+            try reader.skip(8)              // folder, and the RAW+JPG pair it belongs to
+            let name = try reader.ascii(16)
+            let time = try reader.u32()
+            reader.position = start + length
+            files.append(CardFile(
+                id: handle, card: card, name: name, size: size,
+                time: TimeInterval(time), isFolder: folder == 1 || format == 0x3001))
+        }
+        return files
+    }
+
+    /// The same details from the standard command, for one file.
+    static func single(handle: UInt32, _ bytes: [UInt8]) throws -> CardFile {
+        var reader = ByteReader(bytes)
+        let card = try reader.u32()
+        let format = try reader.u16()
+        try reader.skip(2)                  // protection
+        let size = try reader.u32()
         try reader.skip(2 + 4 * 6)          // thumbnail format, size, width, height; image width, height, depth
-        try reader.skip(4 + 2 + 4 + 4)      // parent, association type, association detail, sequence
-        filename = try reader.string()
-        captureDate = (try? reader.string()) ?? ""
+        try reader.skip(4 + 2 + 4 + 4)      // folder, association type and detail, sequence
+        let name = try reader.string()
+        let date = (try? reader.string()) ?? ""
+        return CardFile(
+            id: handle, card: card, name: name, size: UInt64(size),
+            time: seconds(date), isFolder: format == 0x3001)
+    }
+
+    /// Reads dates like 20261228T143005.
+    private static func seconds(_ date: String) -> TimeInterval {
+        let digits = date.filter(\.isNumber)
+        guard digits.count >= 14 else { return 0 }
+        func part(_ from: Int, _ length: Int) -> Int {
+            Int(digits.dropFirst(from).prefix(length)) ?? 0
+        }
+        var parts = DateComponents()
+        parts.year = part(0, 4)
+        parts.month = part(4, 2)
+        parts.day = part(6, 2)
+        parts.hour = part(8, 2)
+        parts.minute = part(10, 2)
+        parts.second = part(12, 2)
+        return CameraClock.calendar.date(from: parts)?.timeIntervalSince1970 ?? 0
+    }
+}
+
+/// The camera counts time as if its local time were UTC, so its times are shown
+/// with a UTC calendar to come out the way the camera shows them.
+enum CameraClock {
+    static let calendar: Calendar = {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0) ?? .current
+        return calendar
+    }()
+
+    private static func formatter(_ template: String) -> DateFormatter {
+        let formatter = DateFormatter()
+        formatter.timeZone = calendar.timeZone
+        formatter.setLocalizedDateFormatFromTemplate(template)
+        return formatter
+    }
+
+    private static let dayFormatter = formatter("EEEEdMMMM")
+    private static let momentFormatter = formatter("dMMMyyyyHHmm")
+
+    /// This iPhone's time now, counted the camera's way.
+    static var now: TimeInterval {
+        Date().timeIntervalSince1970 + TimeInterval(TimeZone.current.secondsFromGMT())
+    }
+
+    static func day(_ time: TimeInterval) -> Int { Int(time / 86_400) }
+
+    static func dayTitle(_ day: Int) -> String {
+        let today = self.day(now)
+        if day == today { return "Today" }
+        if day == today - 1 { return "Yesterday" }
+        if day <= 0 { return "No date" }
+        return dayFormatter.string(from: Date(timeIntervalSince1970: TimeInterval(day) * 86_400))
+    }
+
+    static func moment(_ time: TimeInterval) -> String {
+        time <= 0 ? "No date" : momentFormatter.string(from: Date(timeIntervalSince1970: time))
     }
 }

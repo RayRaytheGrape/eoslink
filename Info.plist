@@ -8,6 +8,21 @@
 	<string>Connects to your camera over its Wi-Fi.</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>
 	<string>Saves pictures you download from the camera.</string>
+	<key>NSBluetoothAlwaysUsageDescription</key>
+	<string>Works as a remote for your camera and turns on its Wi-Fi.</string>
+	<key>NSLocationWhenInUseUsageDescription</key>
+	<string>Sends your location to the camera, so pictures remember where they were taken.</string>
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>bluetooth-central</string>
+		<string>location</string>
+	</array>
+	<key>UISupportedInterfaceOrientations</key>
+	<array>
+		<string>UIInterfaceOrientationPortrait</string>
+		<string>UIInterfaceOrientationLandscapeLeft</string>
+		<string>UIInterfaceOrientationLandscapeRight</string>
+	</array>
 	<key>UIFileSharingEnabled</key>
 	<true/>
 	<key>LSSupportsOpeningDocumentsInPlace</key>
